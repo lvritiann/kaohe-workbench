@@ -326,10 +326,14 @@ def main():
     print("\n[7] 保存语义（云端：全局 Application 指向宿主簿）")
 
     class _Rec(object):
-        def __init__(self):
+        def __init__(self, can_save=True):
             self.calls = []
+            self.can_save = can_save
 
         def Save(self):
+            # ★ 按 2026-11-26 12:24 云端实测：Workbooks 集合没有 Save
+            if not self.can_save:
+                raise AttributeError("Save")
             self.calls.append("save")
 
         def Close(self):
@@ -339,7 +343,7 @@ def main():
         def __init__(self, tag):
             self.tag = tag
             self.wb = _Rec()
-            self.Workbooks = _Rec()
+            self.Workbooks = _Rec(can_save=False)   # 只有 Close，模拟真实成员表
             self.ActiveWorkbook = _Rec()
 
         def Save(self):
@@ -357,7 +361,10 @@ def main():
         auto._CLOSE_METHOD = None
         ok, name = auto._save_ctx(ctx)
         chk(ok, "保存成功（走 %s）" % name)
-        chk(name.startswith("ctx.Application"), "优先用 ctx.Application，选的 %s" % name)
+        chk(name == "ctx.Application.ActiveWorkbook.Save()",
+            "选中实测可用的 ActiveWorkbook 那条（实际 %s）" % name)
+        chk(ctx.Application.ActiveWorkbook.calls == ["save"], "目标簿被 Save 了一次")
+        chk(ctx.Application.Workbooks.calls == [], "Workbooks 没有 Save，没被误调")
         chk(host.wb.calls == [] and host.Workbooks.calls == [],
             "宿主簿一格没动（全局 Save 调用 %d 次）"
             % (len(host.wb.calls) + len(host.Workbooks.calls)))

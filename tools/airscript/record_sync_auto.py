@@ -1,8 +1,12 @@
 # -*- coding: utf-8 -*-
 """考核记录·自动同步（触发式 · 跨工作簿写两本记录表）
 
+v2.2  2026-11-26：按云端实测重排保存候选（ActiveWorkbook.Save 才是真入口）
 v2.1  2026-11-26：保存/关闭改为运行时可探测，兼容桌面 ET 与云端 AirScript PY
 v2.0  2026-11-26：兼容 73 项旧块与 80 项新块（题库换版）
+
+版本自查：搜 "v2.2" 命中即最新；只有 "v2.1" 说明保存候选顺序还是旧的
+（旧顺序也能跑对，只是会先撞一次 Workbooks.Save 不存在再回退，日志多一行异常）。
 
 运行位置：数据源表「考核工作台数据源（V2.1）」的脚本。
   本簿「检查明细」被写入（手机提交 → AirScript webhook）→ 触发本脚本
@@ -179,7 +183,18 @@ def _open_ctx(file_id):
 #                             而记录表的改动**全部丢弃**——日志还显示「已保存」，
 #                             是最难查的那种静默失败。
 #
-#   故不猜环境，改为按优先级逐条试，把实际生效的那条记下来并打进日志。
+#   ★ 2026-11-26 12:24 云端实测（脚本环境 2.0，跑一段只读探针）：
+#       B g.Application          : 有     ← 目标簿自带 Application，可用
+#       C …Workbooks             : 有
+#       D …Workbooks.Save        : 无  ★ 没有这个方法！集合只有 Close
+#       E …Workbooks.Close       : 有  ★ 关闭走它，实测成功
+#       F …ActiveWorkbook        : 有  ★ 保存走它
+#       G g.Save / H g.Close     : 无
+#     所以保存的正确入口是 ctx.Application.ActiveWorkbook.Save()，
+#     而不是我原先猜的 Workbooks.Save()。顺序已按实测重排。
+#
+#   仍保留逐条兜底：客户端 wpspyapi 与云端沙箱的成员表不完全一致，
+#   换环境时不该因为一条不认就整月不落表。
 _SAVE_METHOD = None      # 首次成功后缓存，30 个站块不再重复试
 _CLOSE_METHOD = None
 
@@ -188,10 +203,12 @@ def _candidates_save(ctx):
     out = []
     app = getattr(ctx, "Application", None)
     if app is not None:
-        out.append(("ctx.Application.Workbooks.Save()",
-                    lambda: app.Workbooks.Save()))
+        # 实测可用的一条，放最前
         out.append(("ctx.Application.ActiveWorkbook.Save()",
                     lambda: app.ActiveWorkbook.Save()))
+        # 下面两条是给别的客户端版本留的后路，实测当前环境没有
+        out.append(("ctx.Application.Workbooks.Save()",
+                    lambda: app.Workbooks.Save()))
         out.append(("ctx.Application.Save()", lambda: app.Save()))
     out.append(("ctx.Workbooks.Save()",
                 lambda: ctx.Workbooks.Save()))
