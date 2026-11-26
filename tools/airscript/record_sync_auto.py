@@ -51,6 +51,11 @@ TARGETS = {
 RECENT_MONTHS = 2       # 只处理明细里最近的 N 个会计月（2 = 覆盖跨 26 日分界）
 INSPECT_BASE = 28.0     # V6：二级运营检查段基准分（V5 为 20）
 
+# 明细为空时是否做「记录表连通性自检」（只读，Open + 探测 + Close，不写格子）。
+# 现在是空窗期，靠它提前发现 fileId 失效 / 没权限 / 只认旧块 这类问题；
+# 正式跑起来后若嫌慢可改 False（改完记得重贴）。
+PROBE_ON_EMPTY = True
+
 BLOCK_H = 79            # 兜底步长；正常以标题行探测结果为准
 TITLE_KEY = "二级运营检查记录"
 
@@ -405,6 +410,83 @@ def sync_month(ctx, month, rec, meta):
     return filled, clean, len(skipped)
 
 
+def _probe_year(year, fid):
+    """只读探测一本记录表：能不能打开、12 张月表各是多少块 / 多少项。
+    返回 [(月, 块数, 项数集合 或 None)]，None 表示该月 sheet 不存在。
+
+    ★ 只读不写：不碰任何单元格，Close 时不保存。"""
+    out = []
+    ctx, opened = _open_ctx(fid)
+    try:
+        for m in range(1, 13):
+            name = "%s-%02d" % (year, m)
+            try:
+                ws = _ws(ctx, name)
+                starts = _block_starts(ws)
+            except Exception:
+                out.append((name, None, None))
+                continue
+            if not starts:
+                out.append((name, 0, None))
+                continue
+            cnts = set()
+            for i, s in enumerate(starts):
+                nx = starts[i + 1] if (i + 1) < len(starts) else None
+                _a, _b, _tl, c, _how = _block_layout(ws, s, nx)
+                cnts.add(c)
+            out.append((name, len(starts), sorted(cnts)))
+        return out
+    finally:
+        if opened:
+            try:
+                Application.ActiveWorkbook.Close()
+            except Exception as e:
+                print("  · [WARN] 关闭 %s 未生效：%s" % (year, e))
+
+
+def _probe_targets():
+    """明细为空时的连通性自检。
+
+    ★ 为什么需要：本脚本的主流程在 months 为空时直接 return，
+      于是 Workbooks.Open(TARGETS) 这条路径**永远没被走过**。
+      等 12 月第一条真实数据进来才第一次 Open，一旦 fileId 失效、
+      云文档没权限、或 WPS 弹了「文件已修改」对话框，当月数据就整月落不进来，
+      而且现场不会有人认为这是脚本问题。
+      空窗期先跑一遍，把这类问题提前暴露出来，成本只有几十秒。
+    """
+    print("")
+    print("-" * 62)
+    print("【自检】明细无数据，先验证两本记录表能否打开（只读，不写任何格子）")
+    for year in sorted(TARGETS):
+        fid = TARGETS[year]
+        try:
+            res = _probe_year(year, fid)
+        except Exception as e:
+            print("  · [ERROR] %s 记录表打不开（fileId %s）：%s" % (year, fid, e))
+            print("           → 检查该文件是否还在、当前账号有没有打开权限、fileId 是否被复制错")
+            continue
+        if not res:
+            continue
+        missing = [n for n, k, c in res if k is None]
+        no_blk = [n for n, k, c in res if k == 0]
+        bad = [(n, k, c) for n, k, c in res if k not in (None, 0)
+               and (k != len(STATIONS) or any(x not in (73, 80) for x in c))]
+        ok = [n for n, k, c in res if k not in (None, 0) and n not in [x[0] for x in bad]]
+        print("  · %s：可写月表 %d 张%s" % (
+            year, len(ok),
+            ("，缺 sheet：" + "、".join(missing)) if missing else ""))
+        if no_blk:
+            print("    [WARN] 这些 sheet 探不到站块标题：%s" % "、".join(no_blk))
+        for n, k, c in bad[:6]:
+            print("    [WARN] %s 有 %d 块 / 项数 %s，期望 %d 块 / 73 或 80 项"
+                  % (n, k, c, len(STATIONS)))
+        if ok:
+            sample = ok[-1]
+            hit = [x for x in res if x[0] == sample][0]
+            print("    %s 抽检：%d 块 × %s 项" % (sample, hit[1], hit[2]))
+    print("-" * 62)
+
+
 def main():
     rows = _read_detail()
     rec, meta, months, dropped = _collect(rows)
@@ -415,6 +497,12 @@ def main():
                      "、".join(sorted(set(t for _, _, t in dropped)))))
         else:
             print("检查明细暂无数据，跳过")
+        if PROBE_ON_EMPTY:
+            # 空窗期自检：验证两本记录表能打开。任何异常都吞掉，不影响"空表跳过"的语义。
+            try:
+                _probe_targets()
+            except Exception as e:
+                print("[WARN] 自检本身出错（不影响主流程）：%s" % e)
         return
     todo = sorted(months)[-RECENT_MONTHS:]
     print("明细现有会计月：%s；本次处理：%s"

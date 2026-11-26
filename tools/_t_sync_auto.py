@@ -138,6 +138,12 @@ class FakeApp(object):
         return SHEETS[name]
 
 
+def auto_builtin_app():
+    """取回 load_auto() 注入到 builtins 的那个 FakeApp 实例。"""
+    import builtins
+    return builtins.Application
+
+
 def load_auto():
     """加载 record_sync_auto.py。它在模块末尾无条件 _run()，
     所以先把 Application / Workbooks 塞进 builtins，让它安全空转。"""
@@ -290,6 +296,31 @@ def main():
                          {(ST[0], "2026-12"): ("王五", "2026-12-01", "")})
     chk(r5[0] == -1, "返回 -1 表示未写入（实际 %s）" % (r5,))
     chk(ws5.grid == before, "一格都没动")
+
+    # ---------- 情形 6：空表自检（明细为空时验证记录表能否打开） ----------
+    print("\n[6] 空表自检 _probe_year / _probe_targets")
+    SHEETS.clear()
+    SHEETS["2027-01"] = build_sheet(30, 80, per80, 85)
+    SHEETS["2026-11"] = build_sheet(30, 73, per73, 78)
+    _APP = auto_builtin_app()
+    auto.Workbooks = types.SimpleNamespace(Open=lambda fid, kind=None: _APP)
+    res = auto._probe_year("2027", "fid2027")
+    chk(len(res) == 12, "试了 12 个月（%d）" % len(res))
+    hit = [x for x in res if x[0] == "2027-01"][0]
+    chk(hit[1] == 30 and hit[2] == [80], "2027-01 探到 %d 块 × %s 项" % (hit[1], hit[2]))
+    miss = [x for x in res if x[1] is None]
+    chk(len(miss) == 11, "其余 11 个月判为缺 sheet（%d）" % len(miss))
+    res2 = auto._probe_year("2026", "fid2026")
+    hit2 = [x for x in res2 if x[0] == "2026-11"][0]
+    chk(hit2[1] == 30 and hit2[2] == [73], "2026-11 探到 %d 块 × %s 项" % (hit2[1], hit2[2]))
+    # 自检整体不能抛异常（打不开要打印、要吞掉，不能阻断「空表跳过」）
+    try:
+        auto._probe_targets()
+        ok = True
+    except Exception as e:
+        ok = False
+        print("    异常：%s" % e)
+    chk(ok, "_probe_targets() 不抛异常")
 
     print("\n" + "=" * 60)
     if FAIL:
