@@ -322,6 +322,54 @@ def main():
         print("    异常：%s" % e)
     chk(ok, "_probe_targets() 不抛异常")
 
+    # ---------- 情形 7：保存必须落到「Open 出来的那本簿」，不能落到宿主簿 ----------
+    print("\n[7] 保存语义（云端：全局 Application 指向宿主簿）")
+
+    class _Rec(object):
+        def __init__(self):
+            self.calls = []
+
+        def Save(self):
+            self.calls.append("save")
+
+        def Close(self):
+            self.calls.append("close")
+
+    class _App(object):
+        def __init__(self, tag):
+            self.tag = tag
+            self.wb = _Rec()
+            self.Workbooks = _Rec()
+            self.ActiveWorkbook = _Rec()
+
+        def Save(self):
+            self.wb.Save()
+
+    # 模拟云端：ctx 自带 Application；全局 Application 是「脚本宿主簿」
+    ctx = types.SimpleNamespace()
+    ctx.Application = _App("target")
+    host = _App("host")
+    import builtins
+    saved_global = builtins.Application
+    builtins.Application = host
+    try:
+        auto._SAVE_METHOD = None
+        auto._CLOSE_METHOD = None
+        ok, name = auto._save_ctx(ctx)
+        chk(ok, "保存成功（走 %s）" % name)
+        chk(name.startswith("ctx.Application"), "优先用 ctx.Application，选的 %s" % name)
+        chk(host.wb.calls == [] and host.Workbooks.calls == [],
+            "宿主簿一格没动（全局 Save 调用 %d 次）"
+            % (len(host.wb.calls) + len(host.Workbooks.calls)))
+        chk(auto._SAVE_METHOD == name, "生效方法已缓存：%s" % auto._SAVE_METHOD)
+        ok2, name2 = auto._close_ctx(ctx)
+        chk(ok2, "关闭成功（走 %s）" % name2)
+        chk(host.Workbooks.calls == [], "关闭也没碰宿主簿")
+    finally:
+        builtins.Application = saved_global
+        auto._SAVE_METHOD = None
+        auto._CLOSE_METHOD = None
+
     print("\n" + "=" * 60)
     if FAIL:
         print("失败 %d 项：" % len(FAIL))

@@ -1,19 +1,32 @@
 # -*- coding: utf-8 -*-
-"""考核记录·自动同步（WPS 桌面端「自动化流程」→ 执行PY脚本）
+"""考核记录·自动同步（触发式 · 跨工作簿写两本记录表）
 
+v2.1  2026-11-26：保存/关闭改为运行时可探测，兼容桌面 ET 与云端 AirScript PY
 v2.0  2026-11-26：兼容 73 项旧块与 80 项新块（题库换版）
 
-运行上下文：挂在「考核工作台数据源（V2.1）.xlsx」的「修改表格时」触发器上。
-  本簿「检查明细」被写入（手机提交 → AirScript webhook）→ 立即触发本脚本
+运行位置：数据源表「考核工作台数据源（V2.1）」的脚本。
+  本簿「检查明细」被写入（手机提交 → AirScript webhook）→ 触发本脚本
   → 读明细 → 跨簿写 2026 / 2027 两本记录表的对应月份 sheet。
+
+★★ v2.1 修的是「静默丢改动」，和跑在哪儿无关，两种环境都必须兜住：
+  全局 Application 在桌面 ET 里指向「活动簿」（Open 之后就是目标簿），
+  在云端 AirScript PY 沙箱里却永远指向**脚本宿主簿**（数据源表）。
+  原来写死 Application.ActiveWorkbook.Save()：
+    · 桌面端 → 能存对；
+    · 云端   → 把数据源表存一遍，记录表的改动全部丢弃，
+               日志还打印「已保存」，这是最难查的一类失败。
+  现在 _save_ctx() / _close_ctx() 按优先级逐条试（先 ctx.Application 后全局），
+  成功的那条会打进日志，形如「已保存 2027（ctx.Application.Workbooks.Save()）」。
+  第一次跑完看这一行，就知道你的环境该用哪条，不必再猜。
 
 ★ v2.0 修了什么（都是拿 80 项表跑会出错的地方）：
   ① 明细区间与尾行改为**逐块探测**（按 A 列「合计」行定位），不再用 r0+75 / r0+77。
      旧值在 80 项块里错位 7 行：r0+75 是第 73 项（后 7 项永不写分），
      r0+77 是第 75 项（尾行的「折算得分」会把该项的序号、标准分、说明覆盖成文字）。
   ② PROBE_ROWS 2500 → 3200。80 项 30 块共 2550~2580 行，第 30 块标题在第 2466~2495 行，
-     旧上限只剩 5 行余量，模板顶部多一行说明就探不到第 30 块 → 整表被拒绝写入。
+     旧上限余量最多 5 行，模板顶部多一行说明就探不到第 30 块 → 整表被拒绝写入。
   ③ 每张表末尾打一行「块版式：80 项 × 30 块」，出问题时一眼看出踩了哪种块。
+  ④ 明细为空时做一次只读自检，提前验证两本记录表能不能打开。
 
 与 record_sync.py（手动版）的区别：
   ① 读明细优先用**本簿**，不再跨簿 Open 自己（少一次开销，也避免打开冲突）；
@@ -153,6 +166,102 @@ def _open_ctx(file_id):
     不做「是否已打开」的探测：WPS 对已打开的文件会返回同一实例，
     而按 FullName 猜 fileId 的写法既不可靠又容易误判。"""
     return Workbooks.Open(file_id, "et"), True
+
+
+# ★★ 保存/关闭：两种运行环境的语义完全不同，必须都兜住
+#
+#   桌面 ET（wpspyapi 模块）：Workbooks.Open 之后「活动簿」就是目标簿，
+#                             Application.ActiveWorkbook.Save() 才对。
+#   云端 AirScript PY 沙箱：全局 Application 永远指向**脚本宿主簿**（数据源表），
+#                             目标簿只能从 ctx.Application 拿。
+#                             此时用全局 ActiveWorkbook.Save() 会把数据源表存一遍，
+#                             而记录表的改动**全部丢弃**——日志还显示「已保存」，
+#                             是最难查的那种静默失败。
+#
+#   故不猜环境，改为按优先级逐条试，把实际生效的那条记下来并打进日志。
+_SAVE_METHOD = None      # 首次成功后缓存，30 个站块不再重复试
+_CLOSE_METHOD = None
+
+
+def _candidates_save(ctx):
+    out = []
+    app = getattr(ctx, "Application", None)
+    if app is not None:
+        out.append(("ctx.Application.Workbooks.Save()",
+                    lambda: app.Workbooks.Save()))
+        out.append(("ctx.Application.ActiveWorkbook.Save()",
+                    lambda: app.ActiveWorkbook.Save()))
+        out.append(("ctx.Application.Save()", lambda: app.Save()))
+    out.append(("ctx.Workbooks.Save()",
+                lambda: ctx.Workbooks.Save()))
+    out.append(("ctx.Save()", lambda: ctx.Save()))
+    # 全局这条放最后：它只对桌面语义成立，云端会存错本
+    out.append(("Application.ActiveWorkbook.Save()",
+                lambda: Application.ActiveWorkbook.Save()))
+    return out
+
+
+def _candidates_close(ctx):
+    out = []
+    app = getattr(ctx, "Application", None)
+    if app is not None:
+        out.append(("ctx.Application.Workbooks.Close()",
+                    lambda: app.Workbooks.Close()))
+        out.append(("ctx.Application.ActiveWorkbook.Close()",
+                    lambda: app.ActiveWorkbook.Close()))
+    out.append(("ctx.Workbooks.Close()", lambda: ctx.Workbooks.Close()))
+    out.append(("ctx.Close()", lambda: ctx.Close()))
+    out.append(("Application.ActiveWorkbook.Close()",
+                lambda: Application.ActiveWorkbook.Close()))
+    return out
+
+
+def _call_first(cands, cache_attr):
+    """按顺序试，第一个不抛异常的算成功。→ (描述, 错误串)
+    成功后写进模块级缓存，后续直接复用同一条。"""
+    global _SAVE_METHOD, _CLOSE_METHOD
+    cached = _SAVE_METHOD if cache_attr == "_SAVE_METHOD" else _CLOSE_METHOD
+    if cached:
+        for name, fn in cands:
+            if name == cached:
+                try:
+                    fn()
+                    return name, ""
+                except Exception as e:
+                    # 缓存的那条这次不行了，作废重试全部
+                    if cache_attr == "_SAVE_METHOD":
+                        _SAVE_METHOD = None
+                    else:
+                        _CLOSE_METHOD = None
+                    break
+    errs = []
+    for name, fn in cands:
+        try:
+            fn()
+            if cache_attr == "_SAVE_METHOD":
+                _SAVE_METHOD = name
+            else:
+                _CLOSE_METHOD = name
+            return name, ""
+        except Exception as e:
+            errs.append("%s → %s" % (name, e))
+    return "", " ｜ ".join(errs)
+
+
+def _save_ctx(ctx):
+    """保存 Open 出来的目标簿。→ (是否成功, 说明)"""
+    name, err = _call_first(_candidates_save(ctx), "_SAVE_METHOD")
+    if name:
+        return True, name
+    return False, err
+
+
+def _close_ctx(ctx):
+    """关闭 Open 出来的目标簿。→ (是否成功, 说明)"""
+    name, err = _call_first(_candidates_close(ctx), "_CLOSE_METHOD")
+    if name:
+        return True, name
+    return False, err
 
 
 def _ws(ctx, name):
@@ -438,10 +547,11 @@ def _probe_year(year, fid):
         return out
     finally:
         if opened:
-            try:
-                Application.ActiveWorkbook.Close()
-            except Exception as e:
-                print("  · [WARN] 关闭 %s 未生效：%s" % (year, e))
+            _ok, _info = _close_ctx(ctx)
+            if not _ok:
+                print("  · [WARN] 关闭 %s 未生效：%s" % (year, _info))
+            else:
+                print("  · 关闭 %s 走的是 %s" % (year, _info))
 
 
 def _probe_targets():
@@ -525,28 +635,21 @@ def main():
             f, c, k = sync_month(ctx, month, rec, meta)
             if f >= 0:
                 if opened:
-                    # ★ Workbooks.Open 返回的是 wpspyapi 模块级封装，没有 .Save()/.Close()。
-                    #   必须走 Application.ActiveWorkbook —— Open 之后活动簿就是目标簿。
-                    _ok, _err = False, ""
-                    try:
-                        Application.ActiveWorkbook.Save()
-                        _ok = True
-                    except Exception as _e:
-                        _err = str(_e)
+                    _ok, _info = _save_ctx(ctx)
                     if _ok:
-                        print("  · 已保存 %s" % year)
+                        print("  · 已保存 %s（%s）" % (year, _info))
                     else:
-                        print("  · [ERROR] %s 保存失败：%s" % (year, _err))
+                        print("  · [ERROR] %s 保存失败，改动会丢！试过：%s" % (year, _info))
                 done.append("%s：有扣分 %d / 满分 %d / 未检查 %d" % (month, f, c, k))
         finally:
             if opened:
-                # ★ 关闭结果必须打出来：失败时每触发一次就多开一个窗口，
-                #   一个月 15 次提交会堆到 WPS 卡死，不能静默吞掉。
-                try:
-                    Application.ActiveWorkbook.Close()
-                    print("  · 已关闭 %s" % year)
-                except Exception as _e:
-                    print("  · [WARN] 关闭 %s 未生效：%s" % (year, _e))
+                # ★ 关闭结果必须打出来：失败时每触发一次就多开一个句柄，
+                #   一个月 15 次提交会堆到云端会话耗尽，不能静默吞掉。
+                _ok, _info = _close_ctx(ctx)
+                if _ok:
+                    print("  · 已关闭 %s（%s）" % (year, _info))
+                else:
+                    print("  · [WARN] 关闭 %s 未生效：%s" % (year, _info))
 
     if done:
         print("已同步 · " + " ｜ ".join(done))
