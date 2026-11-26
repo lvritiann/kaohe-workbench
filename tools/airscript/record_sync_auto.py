@@ -65,9 +65,10 @@ RECENT_MONTHS = 2       # 只处理明细里最近的 N 个会计月（2 = 覆�
 INSPECT_BASE = 28.0     # V6：二级运营检查段基准分（V5 为 20）
 
 # 明细为空时是否做「记录表连通性自检」（只读，Open + 探测 + Close，不写格子）。
-# 现在是空窗期，靠它提前发现 fileId 失效 / 没权限 / 只认旧块 这类问题；
-# 正式跑起来后若嫌慢可改 False（改完记得重贴）。
-PROBE_ON_EMPTY = True
+# ★ 2026-11-26 已跑过并全部通过（两本各 12 张可写月表 / 30 块 × 80 项），故关闭。
+#   实测这一趟要 77 秒（Open 2 本 + 24 张表各读 3200 行），而自动化触发有 5 分钟硬限，
+#   留着它是纯浪费预算。只有在改过 fileId、换过表模板、或怀疑打不开时才临时改 True。
+PROBE_ON_EMPTY = False
 
 BLOCK_H = 79            # 兜底步长；正常以标题行探测结果为准
 TITLE_KEY = "二级运营检查记录"
@@ -336,8 +337,21 @@ def _collect(rows):
     return rec, meta, months, dropped
 
 
-def _block_starts(ws):
-    vals = ws.Range("A1:A%d" % PROBE_ROWS).Value2 or ()
+def _read_col_a(ws):
+    """一次读回整列 A（PROBE_ROWS 行），供块起点探测与区间探测共用。
+
+    ★ 为什么：云端每次 Range 往返都有固定开销，30 个站块逐个读 A 列等于 30 次往返。
+      实测空自检（24 张表 × 1 次读 3200 行）就要 77 秒，逐块读会是这个数的几十倍。
+      读一次、在内存里切片，是这里性价比最高的优化。"""
+    try:
+        return ws.Range("A1:A%d" % PROBE_ROWS).Value2 or ()
+    except Exception:
+        return ()
+
+
+def _block_starts(ws, colvals=None):
+    """按 A 列「二级运营检查记录」标题行探测块起点（1-based）。探测不到返回 []。"""
+    vals = colvals if colvals is not None else _read_col_a(ws)
     out = []
     for i, row in enumerate(vals):
         v = row[0] if isinstance(row, (list, tuple)) else row
@@ -346,7 +360,7 @@ def _block_starts(ws):
     return out
 
 
-def _block_layout(ws, r0, next_r0):
+def _block_layout(ws, r0, next_r0, colvals=None):
     """探测一个站块的三处关键行号，兼容 73 项旧块与 80 项新块。
 
     返回 (item_start, item_end, tail_row, item_count, how)
@@ -357,11 +371,15 @@ def _block_layout(ws, r0, next_r0):
 
     ★ 为什么必须探测：2026 年 1—11 月是 73 项（块高 78/79），2026-12 起是 80 项（块高 85/86）。
       同一份脚本要同时能写这两种块，写死任一种都会把分数写到错行。
+    ★ colvals 传进来就复用（一次大读），不传则自己读这一段的 A 列。
     """
     limit = (next_r0 - 1) if next_r0 else (r0 + 110)
     if limit <= r0:
         limit = r0 + 110
-    vals = ws.Range("A%d:A%d" % (r0, limit)).Value2 or ()
+    if colvals is not None:
+        vals = colvals[r0 - 1:limit]        # colvals 从第 1 行起，切片即 r0..limit 行
+    else:
+        vals = ws.Range("A%d:A%d" % (r0, limit)).Value2 or ()
     for i, row in enumerate(vals):
         v = row[0] if isinstance(row, (list, tuple)) else row
         if isinstance(v, str) and v.strip() in TOTAL_WORDS:
@@ -470,7 +488,9 @@ def sync_month(ctx, month, rec, meta):
     except Exception:
         print("  · 记录表无「%s」sheet，跳过" % month)
         return -1, 0, 0
-    starts = _block_starts(ws)
+    # ★ 整列 A 只读一次，块起点探测与 30 个块的区间探测全部复用（省 30 次云端往返）
+    colvals = _read_col_a(ws)
+    starts = _block_starts(ws, colvals)
     if len(starts) != len(STATIONS):
         print("  · [ERROR]「%s」探测到 %d 块，期望 %d 块，本表不动"
               % (month, len(starts), len(STATIONS)))
@@ -482,7 +502,7 @@ def sync_month(ctx, month, rec, meta):
     for i, st in enumerate(STATIONS):
         r0 = starts[i]
         next_r0 = starts[i + 1] if (i + 1) < len(starts) else None
-        a, b, tail, cnt, how = _block_layout(ws, r0, next_r0)
+        a, b, tail, cnt, how = _block_layout(ws, r0, next_r0, colvals)
         layout_seen[cnt] = layout_seen.get(cnt, 0) + 1
         if how == 'fallback' or cnt not in (73, 80):
             # 不中断：探测法已经尽量拿到真区间了，中断等于整月不落表。
@@ -597,7 +617,13 @@ def _probe_targets():
     print("-" * 62)
 
 
+def _secs(t0):
+    """距 t0 的秒数。用 utcnow 差值，不依赖沙箱时区。"""
+    return (datetime.datetime.utcnow() - t0).total_seconds()
+
+
 def main():
+    t0 = datetime.datetime.utcnow()
     rows = _read_detail()
     rec, meta, months, dropped = _collect(rows)
     if not months:
@@ -606,7 +632,7 @@ def main():
                   % (len(dropped), ACCEPT_TYPES,
                      "、".join(sorted(set(t for _, _, t in dropped)))))
         else:
-            print("检查明细暂无数据，跳过")
+            print("检查明细暂无数据，跳过（%.1f 秒）" % _secs(t0))
         if PROBE_ON_EMPTY:
             # 空窗期自检：验证两本记录表能打开。任何异常都吞掉，不影响"空表跳过"的语义。
             try:
@@ -615,32 +641,50 @@ def main():
                 print("[WARN] 自检本身出错（不影响主流程）：%s" % e)
         return
     todo = sorted(months)[-RECENT_MONTHS:]
-    print("明细现有会计月：%s；本次处理：%s"
-          % ("、".join(sorted(months)), "、".join(todo)))
+    print("明细现有会计月：%s；本次处理：%s（读明细 %.1f 秒）"
+          % ("、".join(sorted(months)), "、".join(todo), _secs(t0)))
+    # ★ 补录提醒：明细是累积的，超过 RECENT_MONTHS 的旧月份默认不处理。
+    #   现场事后补一条上上个月的扣分时，最容易以为"跑了就同步了"，其实没进范围。
+    older = sorted(months)[:-RECENT_MONTHS] if len(months) > RECENT_MONTHS else []
+    if older:
+        print("  · 另有 %d 个更早月份不在本次范围（要补录就把 RECENT_MONTHS 临时调大）：%s"
+              % (len(older), "、".join(older)))
+
+    # ★ 按年份分组：同一本记录表只 Open / Save / Close 一次。
+    #   跨 26 日分界时 todo 会有两个月，若恰好同属一年，逐个 Open 等于白白多开一次大簿
+    #   （云端开一个 2500 行的簿要十几秒），而自动化触发只有 5 分钟预算。
+    by_year = {}
+    for month in todo:
+        by_year.setdefault(month[:4], []).append(month)
 
     done = []
-    for month in todo:
-        year = month[:4]
+    for year in sorted(by_year):
         fid = TARGETS.get(year)
         if not fid:
-            print("[WARN] %s 没有对应记录表的 fileId（TARGETS 里补 %s 项），跳过" % (month, year))
+            print("[WARN] %s 年没有对应记录表的 fileId（TARGETS 里补 %s 项），跳过：%s"
+                  % (year, year, "、".join(by_year[year])))
             continue
-        ctx, opened = None, False
+        t_open = datetime.datetime.utcnow()
         try:
             ctx, opened = _open_ctx(fid)
         except Exception as e:
             print("[ERROR] 打不开 %s 的记录表（fileId %s）：%s" % (year, fid, e))
             continue
+        print("  · 打开 %s 记录表（%.1f 秒）" % (year, _secs(t_open)))
         try:
-            f, c, k = sync_month(ctx, month, rec, meta)
-            if f >= 0:
-                if opened:
-                    _ok, _info = _save_ctx(ctx)
-                    if _ok:
-                        print("  · 已保存 %s（%s）" % (year, _info))
-                    else:
-                        print("  · [ERROR] %s 保存失败，改动会丢！试过：%s" % (year, _info))
-                done.append("%s：有扣分 %d / 满分 %d / 未检查 %d" % (month, f, c, k))
+            for month in by_year[year]:
+                t_m = datetime.datetime.utcnow()
+                f, c, k = sync_month(ctx, month, rec, meta)
+                if f >= 0:
+                    done.append("%s：有扣分 %d / 满分 %d / 未检查 %d" % (month, f, c, k))
+                    print("  · %s 写完（%.1f 秒）" % (month, _secs(t_m)))
+            if opened:
+                t_s = datetime.datetime.utcnow()
+                _ok, _info = _save_ctx(ctx)
+                if _ok:
+                    print("  · 已保存 %s（%s，%.1f 秒）" % (year, _info, _secs(t_s)))
+                else:
+                    print("  · [ERROR] %s 保存失败，改动会丢！试过：%s" % (year, _info))
         finally:
             if opened:
                 # ★ 关闭结果必须打出来：失败时每触发一次就多开一个句柄，
@@ -658,6 +702,7 @@ def main():
         print("[WARN] 有下列站名不在 30 物理站清单内，未消费：%s"
               % "、".join(sorted(set(k[0] for k in stray))))
         print("       现场按服务区（如「华山」）录的应改成物理站（华山南 / 华山北）。")
+    print("总耗时 %.1f 秒（云端自动化触发上限 5 分钟，留一半余量才安全）" % _secs(t0))
     return done
 
 

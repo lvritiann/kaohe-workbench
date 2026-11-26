@@ -370,6 +370,42 @@ def main():
         auto._SAVE_METHOD = None
         auto._CLOSE_METHOD = None
 
+    # ---------- 情形 8：同一年两个月 → 记录表只 Open 一次 ----------
+    print("\n[8] 同年两个月只 Open 一次（5 分钟预算）")
+    SHEETS.clear()
+    SHEETS["2027-01"] = build_sheet(30, 80, per80, 85)
+    SHEETS["2027-02"] = build_sheet(30, 80, per80, 85)
+    opens = []
+
+    def _fake_open(fid, kind=None):
+        opens.append(fid)
+        return auto_builtin_app()
+
+    detail = [["月份", "站名", "表类型", "序号", None, None, None, "得分",
+               "结果", "说明", "检查人", "检查时间", "照片", "附件ID", None, "", "否决"]]
+    for m in ("2027-01", "2027-02"):
+        detail.append([m, ST[0], "运营检查", 1, None, None, None, 0,
+                       "扣分", "测试", "张三", m + "-05", "p.jpg", "", None, "", ""])
+    _orig_open = auto.Workbooks
+    _orig_detail = auto._read_detail
+    auto.Workbooks = types.SimpleNamespace(Open=_fake_open)
+    auto._read_detail = lambda: detail
+    auto._SAVE_METHOD = None
+    auto._CLOSE_METHOD = None
+    try:
+        out = auto.main()
+    finally:
+        auto.Workbooks = _orig_open
+        auto._read_detail = _orig_detail
+        auto._SAVE_METHOD = None
+        auto._CLOSE_METHOD = None
+    chk(len(opens) == 1, "两个月同属 2027，Open 次数 = %d（应为 1）" % len(opens))
+    chk(out is not None and len(out) == 2, "两个月都写了（%s）" % (out,))
+    # 两个月的第 1 项都应被扣成 0
+    r1 = SHEETS["2027-01"].Range("E4").Value2
+    r2 = SHEETS["2027-02"].Range("E4").Value2
+    chk(r1 == 0 and r2 == 0, "两月的第 1 项都写到 0（%r / %r）" % (r1, r2))
+
     print("\n" + "=" * 60)
     if FAIL:
         print("失败 %d 项：" % len(FAIL))
