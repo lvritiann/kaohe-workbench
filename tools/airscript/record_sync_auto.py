@@ -61,8 +61,8 @@ SRC_SHEET = "检查明细"
 
 # 目标记录表：年份 → fileId（必须是**云文档**的 fileId，本地副本打不开）
 TARGETS = {
-    "2026": "AWRLUu972xMZmPAPqxiVrxHZwKguaLcED",                  # 考核记录_2026.xlsx（79 行步长）
-    "2027": "sGye2gpaJrMfmhiiZ4c6rxVEtevDVNFz1",                  # 考核记录_2027_新版.xlsx（78 行步长）
+    "2026": "AWRLUu972xMZmPAPqxiVrxHZwKguaLcED",                  # 考核记录_2026.xlsx（1-11 月 73 项/块高 78；12 月 80 项/85）
+    "2027": "sGye2gpaJrMfmhiiZ4c6rxVEtevDVNFz1",                  # 考核记录_2027_新版.xlsx（全部 80 项/块高 85）
 }
 
 RECENT_MONTHS = 2       # 只处理明细里最近的 N 个会计月（2 = 覆盖跨 26 日分界）
@@ -74,7 +74,7 @@ INSPECT_BASE = 28.0     # V6：二级运营检查段基准分（V5 为 20）
 #   留着它是纯浪费预算。只有在改过 fileId、换过表模板、或怀疑打不开时才临时改 True。
 PROBE_ON_EMPTY = False
 
-BLOCK_H = 79            # 兜底步长；正常以标题行探测结果为准
+BLOCK_H = 79            # 仅当 _block_starts 只探到 1 块时的兜底步长；正常以标题行探测为准
 TITLE_KEY = "二级运营检查记录"
 
 # ★★ 2026-11-26 修正：探测上限从 2500 提到 3200。
