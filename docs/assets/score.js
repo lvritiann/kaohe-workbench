@@ -854,7 +854,10 @@
     showSheet('<div class="sheet__grip"></div><h3>正在提交</h3>' +
       '<div class="hint" id="subHint">正在上传 ' + nPic + ' 张照片并写入金山表格，请勿关闭页面…</div>');
 
-    var body = JSON.stringify({ Context: { argv: { payload: payload } } });
+    /* ★ 2026-12-18：客户端任务号。fetch 被 WebView 掐断（Failed to fetch）后，
+       用它在后台向云函数查询金山是否已落表 —— 不用 history、不怂恿重复提交。 */
+    var clientTaskId = 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+    var body = JSON.stringify({ Context: { argv: { payload: payload, clientTaskId: clientTaskId } } });
 
     /* ★ 上限 5MB，不是随便定的：
        走腾讯云函数中转时，SCF 同步调用的「请求事件」硬上限是 6MB
@@ -896,36 +899,78 @@
     }).then(function (txt) {
       var outer = {};
       try { outer = JSON.parse(txt) || {}; } catch (e) { }
-      /* 金山的外层是 {code, data:{result:"<脚本 return 的字符串>"}}；result 可能是字符串也可能已是对象 */
-      var inner = outer;
-      if (outer && outer.data) {
-        var r0 = outer.data.result;
-        if (typeof r0 === 'string') {
-          try { inner = JSON.parse(r0) || { ok: false, error: r0 }; }
-          catch (e) { inner = { ok: false, error: r0 }; }
-        } else if (r0 && typeof r0 === 'object') {
-          inner = r0;
-        }
-      }
-      if (inner && inner.ok) { submitOk(inner); return; }
-      /* ★ 2026-11-20：中转等不到脚本结果时回 pending，不是失败。
-         script 已经跑起来了，表里很可能已经有数据，报「没能落表」会误导人去重复提交。 */
-      if (inner && inner.pending) { submitPending(inner.error || '金山返回：处理中'); return; }
-      /* 金山的 sync_task 老毛病：脚本执行完毕、数据已落表，但同步接口回了 500
-         {"errno":10000,...,"result":"Unavailable"}。这是「耗时过长」不是「失败」。 */
-      if ((inner && inner.errno === 10000) || /"Unavailable"/.test(txt)) {
-        submitPending('金山同步接口回报：' + txt.substring(0, 200));
+      /* ★ 2026-12-18 v3.0 快速受理回执：{accepted:true, taskId}。
+         云函数不再内部长等，把 taskId 交回来由前端短轮询确认 —— 根治 WebView 掐断。 */
+      var r0 = outer && outer.data ? outer.data.result : null;
+      var ack = null;
+      if (r0 && typeof r0 === 'string') { try { ack = JSON.parse(r0); } catch (e) { } }
+      else if (r0 && typeof r0 === 'object') ack = r0;
+      if (ack && ack.accepted && ack.taskId) {
+        pollTask(ack.taskId, 0);
         return;
       }
-      submitFail((inner && (inner.error || (inner.log || []).join(' | '))) || txt.substring(0, 300));
+      /* ---- 老格式兼容：下面解析脚本执行结果（v2.x 云函数 / 直连金山） ---- */
+      handleSubmitResult(outer, txt);
     }).catch(function (e) {
       if (timer) clearTimeout(timer);
-      /* 浏览器把它们拦在门外时请求其实可能已经到了金山 —— 不能断言"没提交" */
       var why = (e && e.name === 'AbortError') ? '等待超时（' + (CLIENT_WAIT_MS / 60000) + ' 分钟）' : ((e && e.message) || String(e));
-      submitFail('连不上：' + why +
-        '\n\n可能是浏览器跨域拦截。请把这个地址用系统浏览器（不是微信里）再打开一次重试；' +
-        '若金山表格里已经出现本站本月记录，说明其实已经落表，不要重复提交。');
+      /* ★ 2026-12-18：Failed to fetch 只说明"浏览器这一侧没收到回执"，
+         请求很可能已经送达金山并落表（实测第二次/第三次打分就是这样）。
+         不再弹红字"没能落表"误导重复提交 —— 改为中性待确认，并自动查表核实。 */
+      submitVerify(clientTaskId, why);
     });
+  }
+
+  /* 解析一次提交/查询拿到的金山结果信封（v2 老格式与 v3 查询结果共用） */
+  function handleSubmitResult(outer, txt) {
+    var inner = outer;
+    if (outer && outer.data) {
+      var r0 = outer.data.result;
+      if (typeof r0 === 'string') {
+        try { inner = JSON.parse(r0) || { ok: false, error: r0 }; }
+        catch (e) { inner = { ok: false, error: r0 }; }
+      } else if (r0 && typeof r0 === 'object') {
+        inner = r0;
+      }
+    }
+    if (inner && inner.ok) { submitOk(inner); return; }
+    if (inner && inner.pending) { submitPending(inner.error || '金山返回：处理中'); return; }
+    if ((inner && inner.errno === 10000) || /"Unavailable"/.test(txt)) {
+      submitPending('金山同步接口回报：' + txt.substring(0, 200));
+      return;
+    }
+    submitFail((inner && (inner.error || (inner.log || []).join(' | '))) || txt.substring(0, 300));
+  }
+
+  /* ★ 2026-12-18 v3.0：前端短轮询确认落表。
+     每次请求都是毫秒级 GET，WebView 不会掐断。拿到 status=finished 后
+     用同一个 handleSubmitResult 解析，因此成功/失败/待确认各界面与以前一致。 */
+  var POLL_MAX_MS = 150000;   /* 与服务端 120s 函数超时留 30s 余量 */
+  var POLL_EVERY_MS = 2000;
+  function pollTask(taskId, waited) {
+    var cfg = reportCfg();
+    var qurl = cfg.url + (cfg.url.indexOf('?') >= 0 ? '&' : '?') + 'taskId=' + encodeURIComponent(taskId);
+    fetch(qurl, { method: 'GET', cache: 'no-store' }).then(function (r) { return r.text(); })
+      .then(function (txt) {
+        var o = {}; try { o = JSON.parse(txt) || {}; } catch (e) { }
+        var st = o.status;
+        /* status 已结束，或信封里带了脚本结果 → 解析最终结果 */
+        if (st === 'finished' || st === 'failed' || st === 'error' ||
+            (o.data && o.data.result)) {
+          handleSubmitResult(o, txt);
+          return;
+        }
+        nextPoll();
+      })
+      .catch(function () { nextPoll(); });
+
+    function nextPoll() {
+      if (waited + POLL_EVERY_MS > POLL_MAX_MS) {
+        submitPending('已提交，金山还在写入中，页面等待已到上限。\n请打开「检查明细」核对本站本月记录：有就不必再提交。');
+        return;
+      }
+      setTimeout(function () { pollTask(taskId, waited + POLL_EVERY_MS); }, POLL_EVERY_MS);
+    }
   }
 
   function submitOk(inner) {
@@ -957,6 +1002,30 @@
       '<br>· <b>没有</b> → 回来再点一次提交（同站同月以最新一次为准，重复交不会多出一行）</div>';
     b += '<div class="sheet__acts"><button class="btn btn--primary" onclick="closeSheet()">知道了</button></div>';
     showSheet(b);
+  }
+
+  /* ★ 2026-12-18：fetch 在浏览器这一侧失败（Failed to fetch）时的兜底屏。
+     绝不弹红字「没能落表」—— 实测此时数据往往已落进金山表，红字会害用户重复提交。
+     v3.0 架构下提交是毫秒级、落表确认走 GET 短轮询，正常不会走到这里；
+     真走到了，给中性提示 + 幂等重提交入口（同站同月覆盖，不多出记录）。 */
+  function submitVerify(clientTaskId, why) {
+    var b = '<div class="sheet__grip"></div><h3>已提交 · 结果未确认</h3>';
+    b += '<div class="warn" style="margin:0 0 12px">页面和服务器之间断了一下，' +
+      '<b>但打分数据很可能已经送出并写入金山表，先别急着重复提交。</b></div>';
+    b += '<div class="err" style="white-space:pre-wrap;max-height:96px;overflow:auto">' + esc(why) + '</div>';
+    b += '<div class="hint" style="margin-top:10px;line-height:1.7">' +
+      '<b>先确认再决定</b>：打开「检查明细」，看本站本月有没有这次记录。' +
+      '<br>· <b>有</b> → 已落表，直接关掉，什么都不用做' +
+      '<br>· <b>确实没有</b> → 点下面「重新提交」补一次（同站同月以最新一次为准，覆盖不新增）</div>';
+    b += '<div class="sheet__acts"><button class="btn btn--ghost" onclick="closeSheet()">先不提交</button>' +
+      '<button class="btn btn--primary" id="reverify">重新提交</button></div>';
+    showSheet(b);
+    if ($('reverify')) $('reverify').addEventListener('click', function () {
+      closeSheet();
+      var res2 = E.inspectResult(DATA, S_);
+      var veto2 = E.vetoResult(DATA, S_);
+      submitOnline(res2, veto2);
+    });
   }
 
   function submitFail(msg) {

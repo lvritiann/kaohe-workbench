@@ -1,5 +1,5 @@
 /* 离线缓存：站点信号差时也能打开打分页 */
-var CACHE = 'kaohe-v6-17';
+var CACHE = 'kaohe-v6-19';
 var SHELL = [
   './',
   'index.html',
@@ -16,6 +16,7 @@ var SHELL = [
   'assets/store.js',
   'assets/ui.js',
   'assets/score.js',
+  'assets/back-nav.js',
   'data/items.json',
   'data/stations.json',
   'data/efficiency.json',
